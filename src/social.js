@@ -12,6 +12,19 @@ const { log, sleep } = require('./util');
 const TIMEOUT_MS = 30000;
 const TRIES = 3;
 
+// Two ways to get a picture onto Instagram:
+//
+//   make    - the original route. Make.com holds the Meta connection and posts for us.
+//             Needs the account to be a Business account linked to a Facebook Page.
+//   direct  - IG_MODE=direct. We log in ourselves, the way the phone app does, and post.
+//             Needs no Facebook Page at all, but is against Instagram's Terms of Service
+//             and the account can be banned. See igDirect.js.
+//
+// Everything below this line is the "make" route. The "direct" route lives in igDirect.js
+// and is handed the job at the bottom of this file.
+const direct = () => String(process.env.IG_MODE || '').trim().toLowerCase() === 'direct';
+const igDirect = () => require('./igDirect');
+
 function webhookUrl() {
   return (process.env.SOCIAL_WEBHOOK_URL || process.env.MAKE_WEBHOOK_URL || '').trim();
 }
@@ -130,6 +143,7 @@ async function uploadTemp(buffer, name) {
 
 // Why Instagram posting is off right now, in plain words (null = it is ready)
 function notReady(settings) {
+  if (direct()) return igDirect().notReady(settings);
   if (!settings.instagramOn) return 'Instagram posting is switched off in Settings';
   if (!webhookUrl()) return 'SOCIAL_WEBHOOK_URL is not set - paste the Make.com webhook address there';
   return null;
@@ -166,6 +180,9 @@ async function checkLink(link) {
 }
 
 async function post({ fileId, caption, item, file, buffer }) {
+  // IG_MODE=direct: no Make, no webhook, no public image link - we post it ourselves.
+  if (direct()) return igDirect().post({ caption, buffer, file });
+
   const url = webhookUrl();
   if (!url) throw new Error('No Make.com webhook address is set');
 
@@ -212,4 +229,4 @@ async function post({ fileId, caption, item, file, buffer }) {
   throw last;
 }
 
-module.exports = { post, checkLink, uploadTemp, uploadOne, useUpload, linkFrom, imageUrl, sign, verify, enabled, notReady, webhookUrl, publicBase };
+module.exports = { post, checkLink, uploadTemp, uploadOne, useUpload, linkFrom, imageUrl, sign, verify, enabled, notReady, webhookUrl, publicBase, direct };

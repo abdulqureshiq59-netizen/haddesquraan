@@ -226,7 +226,10 @@ app.get('/api/status', wrap(async () => {
       on: !!st.settings.instagramOn,
       ready: social.enabled(st.settings),
       why: social.notReady(st.settings),
-      bridge: social.webhookUrl() ? 'Make.com webhook is set' : 'not set',
+      mode: social.direct() ? 'direct' : 'make',
+      bridge: social.direct()
+        ? (process.env.IG_USERNAME ? `posting directly as @${process.env.IG_USERNAME}` : 'IG_USERNAME is not set')
+        : (social.webhookUrl() ? 'Make.com webhook is set' : 'not set'),
       publicUrl: social.publicBase() || null,
     },
     backup: {
@@ -302,9 +305,14 @@ app.post('/api/settings', wrap(async (req) => {
   if (b.hadeesCaption !== undefined) next.hadeesCaption = String(b.hadeesCaption).slice(0, 1000);
   if (b.adminNumber !== undefined) next.adminNumber = digits(b.adminNumber);
   if (b.instagramOn !== undefined) {
-    if (b.instagramOn) {
+    if (b.instagramOn && !social.direct()) {
       if (!social.webhookUrl()) throw new Error('Set SOCIAL_WEBHOOK_URL first - that is the Make.com webhook address');
       if (!social.publicBase()) throw new Error('Set PUBLIC_URL first - Instagram needs a public link to the image');
+    }
+    // IG_MODE=direct posts the picture itself, so there is no webhook and no public link
+    // to check - only the username and password, which notReady() already looks at.
+    if (b.instagramOn && social.direct() && !process.env.IG_USERNAME) {
+      throw new Error('Set IG_USERNAME and IG_PASSWORD first - direct posting logs in with them');
     }
     next.instagramOn = !!b.instagramOn;
   }
