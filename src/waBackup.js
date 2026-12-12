@@ -108,14 +108,19 @@ async function restoreIfMissing() {
   return (info.restored = r);
 }
 
-async function restoreOnce() {
+async function restoreOnce({ includePrev = false } = {}) {
   fs.mkdirSync(AUTH_DIR, { recursive: true });
-  if (fs.existsSync(path.join(AUTH_DIR, 'creds.json'))) return 'local';
+  if (finishedLogin()) return 'local';
   if (!sheets.enabled()) return 'none';
   const tries = Number(process.env.WA_RESTORE_ATTEMPTS || 5);
   for (let i = 1; i <= tries; i++) {
     try {
-      const data = await sheets.getBlob('wa-auth');
+      let data = await sheets.getBlob('wa-auth');
+      let sourceKey = 'wa-auth';
+      if (!data && includePrev) {
+        data = await sheets.getBlob('wa-auth-prev');
+        sourceKey = 'wa-auth-prev';
+      }
       if (!data) return 'none';
       const files = decode(data);
 
@@ -131,15 +136,18 @@ async function restoreOnce() {
       try { creds = credsEntry ? JSON.parse(credsEntry[1]) : null; } catch {}
       if (!creds || !creds.registered || !creds.me) {
         log('The saved WhatsApp login in the Sheet is incomplete - ignoring it, please link again.');
-        await clearAll();
+        await clearAll({ archive: false });
         return 'none';
       }
 
+      // Remove any partial creds written while waiting on a QR screen before restoring the real ones
+      fs.rmSync(AUTH_DIR, { recursive: true, force: true });
+      fs.mkdirSync(AUTH_DIR, { recursive: true });
       for (const [name, content] of wanted) {
         fs.writeFileSync(path.join(AUTH_DIR, path.basename(name)), content);
       }
       lastHash = snapshot()?.hash || null;
-      log(`WhatsApp login restored from Google Sheet (${wanted.length} files, ${Object.keys(files).length - wanted.length} old ones skipped)`);
+      log(`WhatsApp login restored from Google Sheet (${sourceKey}, ${wanted.length} files, ${Object.keys(files).length - wanted.length} old ones skipped)`);
       return 'sheet';
     } catch (e) {
       info.lastError = e.message;
@@ -150,12 +158,16 @@ async function restoreOnce() {
   return 'error';
 }
 
-async function clearAll() {
+async function clearAll({ archive = false } = {}) {
   fs.rmSync(AUTH_DIR, { recursive: true, force: true });
   fs.mkdirSync(AUTH_DIR, { recursive: true });
   lastHash = null;
   if (sheets.enabled()) {
     try {
+      if (archive) {
+        const existing = await sheets.getBlob('wa-auth').catch(() => null);
+        if (existing) await sheets.saveBlob('wa-auth-prev', existing).catch(() => {});
+      }
       await sheets.saveBlob('wa-auth', '');
     } catch (e) {
       log('Could not clear session backup in Sheet:', e.message);

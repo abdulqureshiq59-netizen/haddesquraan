@@ -255,6 +255,20 @@
       </div>
       <div class="hint" id="testInfo"></div>
     </section>
+
+    <section class="card">
+      <h2>Keep-alive self-ping <span class="pill" id="kaPill">–</span></h2>
+      <p class="what">Automatically pings <code>/ping</code> every few minutes so the server stays awake.</p>
+      <dl class="kv">
+        <dt>Target</dt><dd id="kaUrl">–</dd>
+        <dt>Last ping</dt><dd id="kaLast">–</dd>
+        <dt>Total pings</dt><dd id="kaCount">0</dd>
+      </dl>
+      <div class="row tight">
+        <button data-act="pingNow" onclick="apiBtn(this,'/api/ping-now','Pinged')">Ping now</button>
+        <span class="hint" style="margin:0" id="kaNote"></span>
+      </div>
+    </section>
   </div>
 </main>
 <div id="toast"></div>
@@ -392,7 +406,10 @@ function renderWA(w) {
       <ol class="steps"><li>Open WhatsApp on the phone that will post.</li>
       <li>Menu (⋮) → <b>Linked devices</b> → <b>Link a device</b>.</li><li>Point the camera at this code.</li></ol>
       <div class="hint">The code refreshes by itself — that is normal. Don't reload the page while scanning.</div>
-      <div class="row"><button onclick="apiBtn(this,'/api/new-qr','New code')">New code</button></div>
+      <div class="row">
+        <button onclick="apiBtn(this,'/api/new-qr','New code')">New code</button>
+        ${S?.backup?.enabled ? `<button onclick="apiBtn(this,'/api/restore-session','Checking saved session…')">Restore saved session</button>` : ''}
+      </div>
       <label for="pairPhone">Phone not with you? Link with a code instead</label>
       <div class="row tight"><input id="pairPhone" placeholder="923001234567"><button class="primary" onclick="pair(this)">Get code</button></div>`;
   } else {
@@ -492,6 +509,15 @@ function render() {
   $('liveRepeatBtn').className = s.liveRepeat ? 'stop' : '';
   $('testPill').hidden = !(s.testMode || s.liveRepeat);
   $('testInfo').textContent = (s.testMode || s.liveRepeat) ? `${S.test.count} of ${s.testMaxPosts} posts done in this run.` : '';
+
+  /* settings - keep-alive */
+  const ka = S.keepAlive || {};
+  $('kaPill').textContent = !ka.enabled ? 'off' : ka.lastError ? 'error' : ka.running ? `every ${ka.intervalMin || 5} min` : 'starting';
+  $('kaPill').className = 'pill ' + (!ka.enabled ? '' : ka.lastError ? 'bad' : ka.running ? 'ok' : 'warn');
+  $('kaUrl').innerHTML = ka.targetUrl ? `<code>${esc(ka.targetUrl)}</code>` : '–';
+  $('kaLast').textContent = ka.lastPingAt ? `${fmt(ka.lastPingAt)}${ka.lastLatencyMs != null ? ` (${ka.lastLatencyMs}ms)` : ''}` : 'not yet';
+  $('kaCount').textContent = String(ka.pingCount ?? 0);
+  $('kaNote').textContent = ka.lastError ? `Last error: ${ka.lastError}` : (ka.isExternal ? 'Pinging public URL.' : 'Using localhost fallback (set PUBLIC_URL or KEEP_ALIVE_URL on host).');
 
   if (!filled) {
     filled = true;

@@ -46,6 +46,7 @@ const bot = require('./src/bot');
 const social = require('./src/social');
 const tunnel = require('./src/tunnel');
 const image = require('./src/image');
+const keepAlive = require('./src/keepAlive');
 const { log, quietNoise, digits, nowParts, parseHHMM } = require('./src/util');
 quietNoise();
 
@@ -57,6 +58,16 @@ const app = express();
 app.use(express.json({ limit: '100kb' }));
 
 app.get('/health', (req, res) => res.send('ok')); // for uptime pings (keeps Render awake)
+app.get('/ping', (req, res) => {
+  res.json({
+    ok: true,
+    service: 'quran-hadees-bot',
+    now: new Date().toISOString(),
+    uptimeSec: Math.floor(process.uptime()),
+    whatsapp: wa.status.state,
+    keepAlive: keepAlive.status(),
+  });
+});
 
 // ---------- public image link (no password - Instagram has to be able to download it) ----------
 // /img/<drive file id>.<signature>.jpg   The signature is made from IMG_SECRET, so the
@@ -206,6 +217,7 @@ app.get('/api/status', wrap(async () => {
       serviceAccountEmail: drive.serviceAccountEmail(),
       nextRun: { text: 'starting…' },
       settings: {}, lastDate: {}, sentCount: { quran: 0, hadees: 0 }, test: {},
+      keepAlive: keepAlive.status(),
       backup: { enabled: sheets.enabled(), blocked: false, lastError: sheets.status.lastError },
     };
   }
@@ -232,6 +244,7 @@ app.get('/api/status', wrap(async () => {
         : (social.webhookUrl() ? 'Make.com webhook is set' : 'not set'),
       publicUrl: social.publicBase() || null,
     },
+    keepAlive: keepAlive.status(),
     backup: {
       enabled: sheets.enabled(),
       blocked: store.isBlocked(),
@@ -267,6 +280,8 @@ app.post('/api/new-qr', wrap(async () => { await wa.newQr(); return {}; }));
 
 app.post('/api/logout', wrap(async () => { await wa.logout(); return {}; }));
 app.post('/api/reconnect', wrap(async () => { await wa.reconnect(); return {}; }));
+app.post('/api/restore-session', wrap(async () => await wa.restoreSession()));
+app.post('/api/ping-now', wrap(async () => ({ keepAlive: await keepAlive.pingNow() })));
 
 app.post('/api/target', wrap(async (req) => {
   const { kind, id, name } = req.body; // kind: live | test
@@ -383,6 +398,7 @@ async function main() {
 
   // Open the dashboard straight away, so you can always see what is happening
   app.listen(PORT, () => log(`Dashboard running on http://localhost:${PORT}`));
+  keepAlive.start(PORT);
 
   // Running on your own PC with Instagram switched on? Then a public address is needed,
   // because Instagram downloads the picture itself. On Render this is skipped.
@@ -406,6 +422,7 @@ async function main() {
 
 async function shutdown(sig) {
   log(`${sig} received - saving backups before exit`);
+  keepAlive.stop();
   const t = setTimeout(() => process.exit(0), 15000);
   try {
     await store.flush();

@@ -1,0 +1,6 @@
+node_modules/
+.env
+service-account.json
+data/wa-auth/
+data/state.json
+data/ig-session.json

@@ -214,9 +214,9 @@ async function start() {
           return scheduleRestart(500);
         }
         if (code === DisconnectReason.loggedOut) {
-          log('WhatsApp was unlinked from the phone. Clearing the session.');
-          Object.assign(status, { state: 'logged_out', stage: 'starting', me: null, qrDataUrl: null, pairingCode: null });
-          await waBackup.clearAll();
+          log('WhatsApp was unlinked from the phone. Archiving and clearing the session.');
+          Object.assign(status, { state: 'logged_out', stage: 'starting', me: null, qrDataUrl: null, pairingCode: null, lastError: 'WhatsApp unlinked or expired this session. Scan QR or try Restore saved session.' });
+          await waBackup.clearAll({ archive: true });
           return scheduleRestart(1500);
         }
         if (code === DisconnectReason.connectionReplaced) {
@@ -287,7 +287,27 @@ async function logout() {
 async function reconnect() {
   retry = 0;
   status.lastError = null;
+  if (!waBackup.finishedLogin()) {
+    const r = await waBackup.restoreOnce();
+    if (r === 'sheet') waBackup.info.restored = r;
+  }
   await start();
+}
+
+async function restoreSession() {
+  if (isConnected()) return { restored: 'already_connected' };
+  retry = 0;
+  wantPairingFor = null;
+  status.pairingCode = null;
+  status.lastError = null;
+  const r = await waBackup.restoreOnce({ includePrev: true });
+  if (r === 'error') throw new Error(waBackup.info.lastError || 'Could not reach Google Sheet to read the saved session');
+  if (r === 'none') throw new Error('No saved WhatsApp session was found in Google Sheet. Please scan the QR code or use a pairing code.');
+  waBackup.info.restored = r;
+  status.qrDataUrl = null;
+  status.stage = 'starting';
+  await start();
+  return { restored: r };
 }
 
 async function listGroups() {
@@ -339,4 +359,4 @@ async function sendText(jid, text) {
   rememberSent(await sock.sendMessage(jid, { text }));
 }
 
-module.exports = { start, status, isConnected, groupMeta, refreshSenderKey, requestPairingCode, newQr, logout, reconnect, listGroups, sendImage, sendText };
+module.exports = { start, status, isConnected, groupMeta, refreshSenderKey, requestPairingCode, newQr, logout, reconnect, restoreSession, listGroups, sendImage, sendText };
