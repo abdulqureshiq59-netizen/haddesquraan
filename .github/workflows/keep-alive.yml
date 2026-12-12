@@ -8,8 +8,9 @@ on:
 jobs:
   ping:
     runs-on: ubuntu-latest
-    if: ${{ vars.KEEP_ALIVE_URL != '' }}
+    env:
+      TARGET_URL: ${{ vars.KEEP_ALIVE_URL || 'https://haddesquraan.onrender.com/ping' }}
     steps:
       - name: Ping bot /ping endpoint
         run: |
-          curl -fsS --max-time 20 "${{ vars.KEEP_ALIVE_URL }}"
+          curl -fsS --max-time 20 "$TARGET_URL"

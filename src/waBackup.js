@@ -11,6 +11,7 @@ const AUTH_DIR = path.join(DATA_DIR, 'wa-auth');
 const info = { lastBackupAt: null, restored: null, pending: false, lastError: null };
 let lastHash = null;
 let timer = null;
+let scheduledAt = 0;
 
 // Only these are needed to come back without a new QR scan. The per-chat "session-*.json" files
 // are re-created by WhatsApp on their own - and in a big community there can be thousands of them,
@@ -57,6 +58,7 @@ function snapshot() {
 
 async function backupNow() {
   timer = null;
+  scheduledAt = 0;
   if (!sheets.enabled()) return;
   if (info.pending) return;   // we could not read the saved login yet - do NOT overwrite it
   try {
@@ -72,10 +74,14 @@ async function backupNow() {
   }
 }
 
-function schedule(delay = 120000) {
+function schedule(delay = 15000) {
   if (!sheets.enabled()) return;
+  const effectiveDelay = !lastHash ? Math.min(delay, 3000) : delay;
+  const targetAt = Date.now() + effectiveDelay;
+  if (timer && scheduledAt && scheduledAt <= targetAt) return; // never push an earlier backup later
   if (timer) clearTimeout(timer);
-  timer = setTimeout(backupNow, delay);
+  scheduledAt = targetAt;
+  timer = setTimeout(backupNow, effectiveDelay);
 }
 
 // Keeps trying in the background. Until it succeeds the bot must NOT ask for a new QR,
@@ -177,6 +183,8 @@ async function clearAll({ archive = false } = {}) {
 
 async function flush() {
   if (timer) clearTimeout(timer);
+  timer = null;
+  scheduledAt = 0;
   await backupNow(); // skipped automatically if nothing changed
 }
 

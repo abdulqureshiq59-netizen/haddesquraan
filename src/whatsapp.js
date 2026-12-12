@@ -199,7 +199,7 @@ async function start() {
           me: { id: jidNormalizedUser(s.user?.id || ''), name: s.user?.name || '' },
         });
         log(`WhatsApp connected as ${status.me.id}`);
-        waBackup.schedule(5000);
+        waBackup.backupNow().catch(() => waBackup.schedule(3000));
       }
 
       if (connection === 'close') {
