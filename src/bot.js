@@ -241,12 +241,23 @@ async function driveStats(force = false) {
 }
 
 let interval = null;
+let bootTimer = null;
 function startScheduler() {
   clearInterval(interval);
+  clearTimeout(bootTimer);
   interval = setInterval(() => tick().catch((e) => log('Scheduler error:', e.message)), 20000);
-  setTimeout(() => tick().catch(() => {}), 5000);
+  interval.unref?.();
+  bootTimer = setTimeout(() => tick().catch(() => {}), 5000);
+  bootTimer.unref?.();
+}
+
+function stopScheduler() {
+  clearInterval(interval);
+  clearTimeout(bootTimer);
+  interval = null;
+  bootTimer = null;
 }
 
 const clearStatsCache = () => { statsCache = { at: 0, data: null }; };
 
-module.exports = { postPair, tick, nextRun, driveStats, clearStatsCache, startScheduler, isBusy: () => busy, _reset: () => { busy = false; lastLiveAttempt = 0; } };
+module.exports = { postPair, tick, nextRun, driveStats, clearStatsCache, startScheduler, stopScheduler, isBusy: () => busy, _reset: () => { busy = false; lastLiveAttempt = 0; } };

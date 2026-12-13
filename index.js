@@ -39,7 +39,7 @@ const express = require('express');
 
 const store = require('./src/store');
 const sheets = require('./src/sheets');
-const waBackup = require('./src/waBackup');
+const waAuth = require('./src/waAuth');
 const wa = require('./src/whatsapp');
 const drive = require('./src/drive');
 const bot = require('./src/bot');
@@ -250,8 +250,8 @@ app.get('/api/status', wrap(async () => {
       blocked: store.isBlocked(),
       stateRestoredFrom: store.backupInfo.restoredFrom,
       stateLastBackupAt: store.backupInfo.lastMirrorAt,
-      sessionRestored: waBackup.info.restored,
-      sessionLastBackupAt: waBackup.info.lastBackupAt,
+      sessionRestored: waAuth.info.restored,
+      sessionLastBackupAt: waAuth.info.lastBackupAt,
       lastOkAt: sheets.status.lastOkAt,
       lastError: sheets.status.lastError,
       lastErrorAt: sheets.status.lastErrorAt,
@@ -385,9 +385,12 @@ app.post('/api/backup-now', wrap(async () => {
   await sheets.ping();
   store.save();
   await store.flush();
-  await waBackup.backupNow();
+  await waAuth.flush({ force: true });
   return {};
 }));
+
+let httpServer = null;
+let shuttingDown = false;
 
 async function main() {
   if (envInfo.fromHost) log('Settings: taken from environment variables');
@@ -396,8 +399,8 @@ async function main() {
   if (!drive.serviceAccountEmail()) log('WARNING: no Google key found - set GOOGLE_SERVICE_ACCOUNT_JSON or add service-account.json');
   if (!PASS) log('WARNING: DASHBOARD_PASSWORD is not set - the dashboard is open to anyone with the link');
 
-  // Open the dashboard straight away, so you can always see what is happening
-  app.listen(PORT, () => log(`Dashboard running on http://localhost:${PORT}`));
+  // Open the dashboard straight away so health checks pass while storage loads
+  httpServer = app.listen(PORT, () => log(`Dashboard running on http://localhost:${PORT}`));
   keepAlive.start(PORT);
 
   // Running on your own PC with Instagram switched on? Then a public address is needed,
@@ -408,27 +411,40 @@ async function main() {
 
   const r = await store.init();
   log(`State: ${r}`);
-  const w = await waBackup.restoreIfMissing();
-  log(`WhatsApp login: ${w}`);
 
-  if (waBackup.info.pending) {
-    // a saved login is probably in the Sheet - wait for it instead of asking for a new QR
-    waBackup.info.onRestored = () => wa.start().catch((e) => log('WhatsApp start failed:', e.message));
-  } else {
-    await wa.start();
-  }
+  // Never start WhatsApp before persistent session storage finishes loading
+  const w = await waAuth.init({ shouldAbort: () => shuttingDown });
+  log(`WhatsApp session storage: ${w}`);
+  if (shuttingDown) return;
+
+  await wa.boot();
+  if (shuttingDown) return;
   bot.startScheduler();
 }
 
 async function shutdown(sig) {
-  log(`${sig} received - saving backups before exit`);
+  if (shuttingDown) return;
+  shuttingDown = true;
+  log(`${sig} received - stopping HTTP traffic, detaching WhatsApp, and flushing session storage`);
   keepAlive.stop();
-  const t = setTimeout(() => process.exit(0), 15000);
+  bot.stopScheduler();
+  tunnel.stop();
+
+  const t = setTimeout(() => process.exit(0), 20000);
+  t.unref?.();
   try {
+    if (httpServer) {
+      await new Promise((resolve) => {
+        httpServer.close(() => resolve());
+        httpServer.closeIdleConnections?.();
+        setTimeout(resolve, 2000);
+      });
+    }
+    await wa.stop();
     await store.flush();
-    await waBackup.flush();
+    await waAuth.flush();
   } catch (e) {
-    log('Final backup error:', e.message);
+    log('Graceful shutdown error:', e.message);
   }
   clearTimeout(t);
   process.exit(0);

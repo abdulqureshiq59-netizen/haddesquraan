@@ -1,27 +1,24 @@
-// WhatsApp connection (Baileys) with BOTH login methods: QR code and 8-digit pairing code.
-// Designed to stay calm while linking: one socket at a time, the QR stays on screen until a new
-// one actually arrives, and "restart required" right after a scan is handled silently.
+// WhatsApp connection (Baileys) backed by persistent remote auth (waAuth),
+// zero-downtime deploy handover, stale-socket guards, and a 60s connect watchdog.
 const fs = require('fs');
 const path = require('path');
 const QRCode = require('qrcode');
 const pino = require('pino');
 const {
   default: makeWASocket,
-  useMultiFileAuthState,
   DisconnectReason,
   fetchLatestBaileysVersion,
   Browsers,
   jidNormalizedUser,
 } = require('@whiskeysockets/baileys');
-const waBackup = require('./waBackup');
+const defaultWaAuth = require('./waAuth');
+const { DATA_DIR } = require('./store');
 const { log, sleep, digits } = require('./util');
 
-const AUTH_DIR = waBackup.AUTH_DIR;
-const SENT_FILE = path.join(AUTH_DIR, '..', 'sent-messages.json');
+const SENT_FILE = path.join(DATA_DIR, 'sent-messages.json');
 
 // WhatsApp asks the sender to send a message AGAIN when a member's phone could not read it
-// ("retry receipt"). If we cannot answer that, THAT MEMBER NEVER SEES THE IMAGE - the message
-// shows only on our own phone. So every message we send is kept here for a while.
+// ("retry receipt"). Keeping recent outgoing messages lets us answer retry receipts.
 const sentStore = new Map();
 function loadSent() {
   try {
@@ -38,24 +35,15 @@ function rememberSent(msg) {
   } catch {}
 }
 
-// WhatsApp remembers which members it has already given the group key to. If that memory is
-// stale (members joined, or the session was rebuilt), those members get a message they cannot
-// open - it simply never appears for them. Clearing the memory makes WhatsApp hand the key to
-// every current member again on the next send.
 const keyRefreshed = new Map();
 const KEY_REFRESH_MS = 30 * 60 * 1000;
 
-function refreshSenderKey(jid, force = false) {
+async function refreshSenderKey(jid, force = false) {
   const last = keyRefreshed.get(jid) || 0;
   if (!force && Date.now() - last < KEY_REFRESH_MS) return 0;
   let removed = 0;
   try {
-    for (const name of fs.readdirSync(AUTH_DIR)) {
-      if (!/^sender-key-memory/.test(name)) continue;
-      if (!name.includes(jid.split('@')[0])) continue;
-      fs.unlinkSync(path.join(AUTH_DIR, name));
-      removed++;
-    }
+    removed = await deps.waAuth.clearKeysByPrefix('sender-key-memory', jid.split('@')[0]);
   } catch (e) {
     log('Could not refresh the group key memory:', e.message);
   }
@@ -64,29 +52,40 @@ function refreshSenderKey(jid, force = false) {
   return removed;
 }
 
-// Fresh member list before every group send, so the keys reach everyone who is in the group NOW
 const groupCache = new Map();
 async function groupMeta(jid, fresh = false) {
   const hit = groupCache.get(jid);
   if (!fresh && hit && Date.now() - hit.at < 5 * 60 * 1000) return hit.data;
-  const data = await sock.groupMetadata(jid);
+  if (!activeSock) throw new Error('WhatsApp socket is not active');
+  const data = await activeSock.groupMetadata(jid);
   groupCache.set(jid, { at: Date.now(), data });
   return data;
 }
-const logger = pino({ level: process.env.BAILEYS_LOG || 'silent' });
-const QR_TIMEOUT_MS = 75000; // how long one QR stays valid before Baileys makes a new one
 
-let sock = null;
-let gen = 0;            // only the newest socket's events count
-let starting = false;   // never build two sockets at once
-let retry = 0;
+const logger = pino({ level: process.env.BAILEYS_LOG || 'silent' });
+const QR_TIMEOUT_MS = 75000;
+
+const deps = {
+  makeSocket: makeWASocket,
+  fetchVersion: fetchLatestBaileysVersion,
+  waAuth: defaultWaAuth,
+  startDelayMs: undefined,
+  watchdogMs: undefined,
+};
+
+let activeSock = null;
+let starting = false;
+let shuttingDown = false;
+let reconnectAttempts = 0;
 let reconnectTimer = null;
-let wantPairingFor = null; // phone number waiting for a pairing code
+let watchdogTimer = null;
+let pairingTimer = null;
+let wantPairingFor = null;
 
 const status = {
   // linking | connected | reconnecting | replaced | logged_out | error
   state: 'linking',
-  stage: 'starting',     // what to tell the user while linking
+  stage: 'starting',     // starting | handover | qr | refreshing | pairing | finishing | done
   qrDataUrl: null,
   qrExpiresAt: null,
   pairingCode: null,
@@ -98,45 +97,137 @@ const status = {
 };
 
 const isConnected = () => status.state === 'connected';
-const registered = () => !!sock?.authState?.creds?.registered;
+const hasSession = () => deps.waAuth.hasSession();
+
+function clearTimers() {
+  clearTimeout(reconnectTimer);
+  clearTimeout(watchdogTimer);
+  clearTimeout(pairingTimer);
+  reconnectTimer = null;
+  watchdogTimer = null;
+  pairingTimer = null;
+}
+
+function detachSocket(s) {
+  if (!s) return;
+  try { s.ev?.removeAllListeners?.('connection.update'); } catch {}
+  try { s.ev?.removeAllListeners?.('creds.update'); } catch {}
+  try { s.ev?.removeAllListeners?.(); } catch {}
+  try { s.end?.(undefined); } catch {}
+}
 
 function scheduleRestart(ms) {
+  if (shuttingDown) return;
   clearTimeout(reconnectTimer);
-  reconnectTimer = setTimeout(() => start().catch((e) => log('Reconnect error:', e.message)), ms);
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    start().catch((e) => log('Reconnect error:', e.message));
+  }, ms);
+  reconnectTimer.unref?.();
+}
+
+function armWatchdog(s) {
+  clearTimeout(watchdogTimer);
+  const ms = deps.watchdogMs !== undefined
+    ? Number(deps.watchdogMs)
+    : Number(process.env.WA_CONNECT_WATCHDOG_MS || 60000);
+  if (!ms || ms <= 0) return;
+
+  watchdogTimer = setTimeout(() => {
+    watchdogTimer = null;
+    if (shuttingDown || activeSock !== s || isConnected()) return;
+    if (status.qrDataUrl || status.pairingCode) return;
+    log(`WhatsApp connection watchdog triggered after ${Math.round(ms / 1000)}s without open/QR - restarting`);
+    detachSocket(s);
+    activeSock = null;
+    reconnectAttempts++;
+    const delay = Math.min(60000, 2000 * reconnectAttempts);
+    status.state = hasSession() ? 'reconnecting' : 'linking';
+    status.lastError = 'Connection timed out while starting - retrying';
+    scheduleRestart(delay);
+  }, ms);
+  watchdogTimer.unref?.();
+}
+
+function getStartupDelayMs() {
+  if (deps.startDelayMs !== undefined && deps.startDelayMs !== null) {
+    return Math.max(0, Number(deps.startDelayMs) || 0);
+  }
+  if (process.env.WHATSAPP_START_DELAY_MS !== undefined && process.env.WHATSAPP_START_DELAY_MS !== '') {
+    return Math.max(0, Number(process.env.WHATSAPP_START_DELAY_MS) || 0);
+  }
+  if (process.env.RENDER || process.env.RENDER_EXTERNAL_URL) return 25000;
+  return 0;
+}
+
+// Wait for deploy handover in cloud environments before connecting so the previous
+// instance can finish flushing final Signal keys and cleanly disconnect.
+async function boot() {
+  shuttingDown = false;
+  if (!deps.waAuth.info.loaded) {
+    throw new Error('Cannot start WhatsApp before persistent session storage finishes loading');
+  }
+  const delayMs = getStartupDelayMs();
+  if (delayMs > 0 && deps.waAuth.hasSession()) {
+    status.state = 'reconnecting';
+    status.stage = 'handover';
+    status.lastError = null;
+    log(`Waiting ${Math.round(delayMs / 1000)}s for previous instance handover before connecting WhatsApp...`);
+    await sleep(delayMs);
+    if (shuttingDown) return;
+    try {
+      await deps.waAuth.reload();
+      log('Re-read remote session table after handover delay');
+    } catch (e) {
+      log('Could not reload session table after handover delay, using loaded copy:', e.message);
+    }
+  }
+  if (shuttingDown) return;
+  await start();
 }
 
 async function start() {
-  if (starting) return;
+  if (starting || shuttingDown) return;
+  if (!deps.waAuth.info.loaded) {
+    throw new Error('Cannot start WhatsApp before persistent session storage finishes loading');
+  }
   starting = true;
   if (!sentStore.size) loadSent();
-  clearTimeout(reconnectTimer);
-  const myGen = ++gen;
+  clearTimers();
+
   try {
-    if (sock) { try { sock.end(undefined); } catch {} sock = null; }
-    fs.mkdirSync(AUTH_DIR, { recursive: true });
+    if (activeSock) {
+      detachSocket(activeSock);
+      activeSock = null;
+    }
 
-    const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+    if (deps.waAuth.hasUnfinishedPairing()) {
+      log('Detected unfinished WhatsApp pairing attempt (me without account) - clearing session to avoid login loop');
+      await deps.waAuth.clear({ archive: false });
+    }
+
+    const { state, saveCreds } = await deps.waAuth.getAuthState();
     let version;
-    try { ({ version } = await fetchLatestBaileysVersion()); } catch {}
+    try { ({ version } = await deps.fetchVersion()); } catch {}
 
-    if (!state.creds.registered) {
+    if (!deps.waAuth.hasSession()) {
       status.state = 'linking';
       if (!status.qrDataUrl && !status.pairingCode) status.stage = 'starting';
     } else if (status.stage === 'finishing') {
-      // just scanned/paired - keep showing "almost done" instead of flashing "reconnecting"
       status.state = 'linking';
     } else if (status.state !== 'connected') {
       status.state = 'reconnecting';
     }
     status.attempts++;
 
-    const s = makeWASocket({
+    const s = deps.makeSocket({
       ...(version ? { version } : {}),
       auth: state,
       logger,
       browser: Browsers.ubuntu('Chrome'),
       markOnlineOnConnect: false,
       syncFullHistory: false,
+      shouldSyncHistoryMessage: () => false,
       printQRInTerminal: false,
       qrTimeout: QR_TIMEOUT_MS,
       connectTimeoutMs: 60000,
@@ -144,21 +235,27 @@ async function start() {
       retryRequestDelayMs: 1000,
       maxMsgRetryCount: 5,
       defaultQueryTimeoutMs: 60000,
-      // answer "please send it again" requests from members whose phone could not read the image
       getMessage: async (key) => sentStore.get(key?.id) || undefined,
       cachedGroupMetadata: async (jid) => groupCache.get(jid)?.data,
     });
-    sock = s;
+    activeSock = s;
+    armWatchdog(s);
 
-    s.ev.on('creds.update', async () => { await saveCreds(); waBackup.schedule(); });
+    s.ev.on('creds.update', async () => {
+      if (activeSock !== s || shuttingDown) return;
+      await saveCreds();
+    });
 
-    // A pairing code was requested before the socket existed - ask for it now
-    if (wantPairingFor && !state.creds.registered) {
+    if (wantPairingFor && !deps.waAuth.hasSession()) {
       const number = wantPairingFor;
-      setTimeout(async () => {
-        if (myGen !== gen || registered()) return;
+      pairingTimer = setTimeout(async () => {
+        pairingTimer = null;
+        if (activeSock !== s || shuttingDown || deps.waAuth.hasSession()) return;
         try {
           const code = await s.requestPairingCode(number);
+          if (activeSock !== s || shuttingDown) return;
+          clearTimeout(watchdogTimer);
+          watchdogTimer = null;
           status.pairingCode = code.length === 8 ? `${code.slice(0, 4)}-${code.slice(4)}` : code;
           status.pairingNumber = number;
           status.stage = 'pairing';
@@ -171,13 +268,16 @@ async function start() {
           log(status.lastError);
         }
       }, 1500);
+      pairingTimer.unref?.();
     }
 
     s.ev.on('connection.update', async (u) => {
-      if (myGen !== gen) return; // event from an old socket - ignore
+      if (activeSock !== s || shuttingDown) return;
       const { connection, lastDisconnect, qr } = u;
 
       if (qr && !wantPairingFor) {
+        clearTimeout(watchdogTimer);
+        watchdogTimer = null;
         status.state = 'linking';
         status.stage = 'qr';
         status.qrDataUrl = await QRCode.toDataURL(qr, { margin: 1, width: 320 });
@@ -190,7 +290,9 @@ async function start() {
       }
 
       if (connection === 'open') {
-        retry = 0;
+        clearTimeout(watchdogTimer);
+        watchdogTimer = null;
+        reconnectAttempts = 0;
         wantPairingFor = null;
         Object.assign(status, {
           state: 'connected', stage: 'done', qrDataUrl: null, qrExpiresAt: null,
@@ -199,45 +301,65 @@ async function start() {
           me: { id: jidNormalizedUser(s.user?.id || ''), name: s.user?.name || '' },
         });
         log(`WhatsApp connected as ${status.me.id}`);
-        waBackup.backupNow().catch(() => waBackup.schedule(3000));
+        deps.waAuth.flush({ force: true }).catch((e) => log('Initial session flush failed:', e.message));
       }
 
       if (connection === 'close') {
+        clearTimeout(watchdogTimer);
+        clearTimeout(pairingTimer);
+        watchdogTimer = null;
+        pairingTimer = null;
+
         const code = lastDisconnect?.error?.output?.statusCode;
         const msg = lastDisconnect?.error?.message || '';
 
-        // Right after a successful scan/pairing WhatsApp always asks for a restart - this is normal
+        // Always detach and remove listeners from the closed socket before handling close
+        detachSocket(s);
+        activeSock = null;
+
+        if (code === DisconnectReason.connectionReplaced) {
+          Object.assign(status, {
+            state: 'replaced',
+            qrDataUrl: null,
+            lastError: 'Another copy of this bot took over the WhatsApp session. Run only one copy (PC or server, not both), then press Reconnect.',
+          });
+          return log(status.lastError);
+        }
+
+        if (code === DisconnectReason.loggedOut) {
+          log('WhatsApp was logged out / unlinked. Clearing stored session and starting fresh for a new QR.');
+          reconnectAttempts = 0;
+          wantPairingFor = null;
+          Object.assign(status, {
+            state: 'logged_out',
+            stage: 'starting',
+            me: null,
+            qrDataUrl: null,
+            pairingCode: null,
+            lastError: 'WhatsApp unlinked or expired this session. Scan the new QR code or try Restore saved session.',
+          });
+          await deps.waAuth.clear({ archive: true });
+          return scheduleRestart(1000);
+        }
+
         if (code === DisconnectReason.restartRequired) {
           status.stage = 'finishing';
           status.qrDataUrl = null;
           log('Link accepted - finishing connection…');
           return scheduleRestart(500);
         }
-        if (code === DisconnectReason.loggedOut) {
-          log('WhatsApp was unlinked from the phone. Archiving and clearing the session.');
-          Object.assign(status, { state: 'logged_out', stage: 'starting', me: null, qrDataUrl: null, pairingCode: null, lastError: 'WhatsApp unlinked or expired this session. Scan QR or try Restore saved session.' });
-          await waBackup.clearAll({ archive: true });
-          return scheduleRestart(1500);
-        }
-        if (code === DisconnectReason.connectionReplaced) {
-          Object.assign(status, {
-            state: 'replaced',
-            lastError: 'Another copy of this bot took over the WhatsApp session. Run only one copy (PC or server, not both), then press Reconnect.',
-          });
-          return log(status.lastError);
-        }
 
-        if (!registered()) {
-          // still linking: the QR simply expired, or the connection dropped mid-scan
+        if (!deps.waAuth.hasSession()) {
           status.state = 'linking';
           status.stage = status.pairingCode ? 'pairing' : 'refreshing';
           status.lastError = null;
           return scheduleRestart(1200);
         }
 
+        reconnectAttempts++;
+        const delay = Math.min(60000, 2000 * reconnectAttempts);
         status.state = 'reconnecting';
         status.lastError = msg || `connection closed (${code})`;
-        const delay = Math.min(60000, 2000 * 2 ** Math.min(retry++, 5));
         log(`WhatsApp disconnected (${code}). Reconnecting in ${Math.round(delay / 1000)}s`);
         scheduleRestart(delay);
       }
@@ -245,6 +367,15 @@ async function start() {
   } finally {
     starting = false;
   }
+}
+
+async function stop() {
+  shuttingDown = true;
+  clearTimers();
+  const s = activeSock;
+  activeSock = null;
+  detachSocket(s);
+  await deps.waAuth.flush().catch((e) => log('Session flush on stop failed:', e.message));
 }
 
 async function requestPairingCode(phone) {
@@ -255,8 +386,8 @@ async function requestPairingCode(phone) {
   status.pairingCode = null;
   status.qrDataUrl = null;
   status.stage = 'pairing';
-  await start();                       // fresh socket that asks for the code
-  for (let i = 0; i < 40; i++) {       // wait up to ~20s for the code
+  await start();
+  for (let i = 0; i < 40; i++) {
     if (status.pairingCode) return status.pairingCode;
     if (status.lastError) throw new Error(status.lastError);
     await sleep(500);
@@ -273,47 +404,52 @@ async function newQr() {
 }
 
 async function logout() {
-  gen++;                     // ignore the close event caused by our own logout
-  clearTimeout(reconnectTimer);
+  clearTimers();
   wantPairingFor = null;
-  try { await sock?.logout(); } catch {}
-  try { sock?.end(undefined); } catch {}
-  sock = null;
-  Object.assign(status, { state: 'linking', stage: 'starting', me: null, qrDataUrl: null, pairingCode: null, connectedAt: null });
-  await waBackup.clearAll();
-  await start();
+  reconnectAttempts = 0;
+  const s = activeSock;
+  activeSock = null;
+  if (s) {
+    try { s.ev?.removeAllListeners?.(); } catch {}
+    try { await s.logout?.(); } catch {}
+    try { s.end?.(undefined); } catch {}
+  }
+  Object.assign(status, { state: 'linking', stage: 'starting', me: null, qrDataUrl: null, pairingCode: null, connectedAt: null, lastError: null });
+  await deps.waAuth.clear({ archive: false });
+  if (!shuttingDown) await start();
 }
 
 async function reconnect() {
-  retry = 0;
+  shuttingDown = false;
+  reconnectAttempts = 0;
   status.lastError = null;
-  if (!waBackup.finishedLogin()) {
-    const r = await waBackup.restoreOnce();
-    if (r === 'sheet') waBackup.info.restored = r;
+  if (!deps.waAuth.hasSession()) {
+    await deps.waAuth.reload().catch(() => {});
   }
   await start();
 }
 
 async function restoreSession() {
   if (isConnected()) return { restored: 'already_connected' };
-  retry = 0;
+  shuttingDown = false;
+  reconnectAttempts = 0;
   wantPairingFor = null;
   status.pairingCode = null;
   status.lastError = null;
-  const r = await waBackup.restoreOnce({ includePrev: true });
-  if (r === 'error') throw new Error(waBackup.info.lastError || 'Could not reach Google Sheet to read the saved session');
-  if (r === 'none') throw new Error('No saved WhatsApp session was found in Google Sheet. Please scan the QR code or use a pairing code.');
-  waBackup.info.restored = r;
+  const src = await deps.waAuth.reload({ includePrev: true });
+  if (!deps.waAuth.hasSession()) {
+    throw new Error('No saved WhatsApp session was found in remote storage. Please scan the QR code or use a pairing code.');
+  }
   status.qrDataUrl = null;
   status.stage = 'starting';
   await start();
-  return { restored: r };
+  return { restored: src };
 }
 
 async function listGroups() {
-  if (!isConnected()) throw new Error('WhatsApp is not connected');
-  const groups = await sock.groupFetchAllParticipating();
-  const meIds = new Set([sock.user?.id, sock.user?.lid].filter(Boolean).map((j) => jidNormalizedUser(j)));
+  if (!isConnected() || !activeSock) throw new Error('WhatsApp is not connected');
+  const groups = await activeSock.groupFetchAllParticipating();
+  const meIds = new Set([activeSock.user?.id, activeSock.user?.lid].filter(Boolean).map((j) => jidNormalizedUser(j)));
   return Object.values(groups)
     .map((g) => {
       const parts = g.participants || [];
@@ -338,25 +474,74 @@ async function listGroups() {
 }
 
 async function sendImage(jid, buffer, mimetype, caption) {
-  if (!isConnected()) throw new Error('WhatsApp is not connected');
+  if (!isConnected() || !activeSock) throw new Error('WhatsApp is not connected');
   let members = null;
   if (jid.endsWith('@g.us')) {
     try {
-      const meta = await groupMeta(jid, true);      // always fresh before a group send
+      const meta = await groupMeta(jid, true);
       members = (meta.participants || []).length;
     } catch (e) {
       log('Could not refresh the group member list:', e.message);
     }
-    refreshSenderKey(jid);                          // make sure every member can open it
+    await refreshSenderKey(jid);
   }
-  const msg = await sock.sendMessage(jid, { image: buffer, mimetype, ...(caption ? { caption } : {}) });
+  const msg = await activeSock.sendMessage(jid, { image: buffer, mimetype, ...(caption ? { caption } : {}) });
   rememberSent(msg);
   return { id: msg?.key?.id || null, members };
 }
 
 async function sendText(jid, text) {
-  if (!isConnected()) throw new Error('WhatsApp is not connected');
-  rememberSent(await sock.sendMessage(jid, { text }));
+  if (!isConnected() || !activeSock) throw new Error('WhatsApp is not connected');
+  rememberSent(await activeSock.sendMessage(jid, { text }));
 }
 
-module.exports = { start, status, isConnected, groupMeta, refreshSenderKey, requestPairingCode, newQr, logout, reconnect, restoreSession, listGroups, sendImage, sendText };
+function _configureForTest(overrides = {}) {
+  clearTimers();
+  detachSocket(activeSock);
+  activeSock = null;
+  starting = false;
+  shuttingDown = false;
+  reconnectAttempts = 0;
+  wantPairingFor = null;
+  Object.assign(status, {
+    state: 'linking',
+    stage: 'starting',
+    qrDataUrl: null,
+    qrExpiresAt: null,
+    pairingCode: null,
+    pairingNumber: null,
+    me: null,
+    lastError: null,
+    connectedAt: null,
+    attempts: 0,
+  });
+  Object.assign(deps, {
+    makeSocket: overrides.makeSocket ?? makeWASocket,
+    fetchVersion: overrides.fetchVersion ?? fetchLatestBaileysVersion,
+    waAuth: overrides.waAuth ?? defaultWaAuth,
+    startDelayMs: overrides.startDelayMs,
+    watchdogMs: overrides.watchdogMs,
+  });
+}
+
+module.exports = {
+  boot,
+  start,
+  stop,
+  status,
+  isConnected,
+  hasSession,
+  groupMeta,
+  refreshSenderKey,
+  requestPairingCode,
+  newQr,
+  logout,
+  reconnect,
+  restoreSession,
+  listGroups,
+  sendImage,
+  sendText,
+  _configureForTest,
+  _getActiveSock: () => activeSock,
+  _getReconnectAttempts: () => reconnectAttempts,
+};

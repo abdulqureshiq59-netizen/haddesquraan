@@ -1,5 +1,5 @@
-// Built-in keep-alive service that pings this server every 5 minutes so free hosts
-// (or tunnel/socket connections) stay active without needing an external monitor.
+// Built-in keep-alive service that pings /health every 4 minutes when a public URL is configured,
+// keeping the instance awake on PaaS hosts without needing an external monitor.
 const { log } = require('./util');
 
 const PING_TIMEOUT_MS = 15000;
@@ -11,7 +11,7 @@ let serverPort = 3000;
 const state = {
   enabled: String(process.env.KEEP_ALIVE || 'true').toLowerCase() !== 'false',
   running: false,
-  intervalMin: Math.min(60, Math.max(1, Number(process.env.KEEP_ALIVE_INTERVAL_MIN || 5) || 5)),
+  intervalMin: Math.min(60, Math.max(1, Number(process.env.KEEP_ALIVE_INTERVAL_MIN || 4) || 4)),
   targetUrl: null,
   isExternal: false,
   pingCount: 0,
@@ -24,7 +24,7 @@ const state = {
 
 function normalizePingUrl(raw) {
   const u = new URL(String(raw).trim());
-  if (!u.pathname || u.pathname === '/') u.pathname = '/ping';
+  if (!u.pathname || u.pathname === '/') u.pathname = '/health';
   return u.toString();
 }
 
@@ -41,7 +41,7 @@ function resolveTarget(port = serverPort) {
   try {
     return { url: normalizePingUrl(raw), isExternal };
   } catch {
-    return { url: `http://127.0.0.1:${port}/ping`, isExternal: false };
+    return { url: `http://127.0.0.1:${port}/health`, isExternal: false };
   }
 }
 
@@ -91,6 +91,11 @@ function start(port = 3000) {
   const { url, isExternal } = resolveTarget(serverPort);
   state.targetUrl = url;
   state.isExternal = isExternal;
+  if (!isExternal && String(process.env.KEEP_ALIVE_LOCAL || '') !== 'true') {
+    state.running = false;
+    log('Keep-alive self-ping idle (no PUBLIC_URL / RENDER_EXTERNAL_URL configured)');
+    return;
+  }
   state.running = true;
 
   const ms = state.intervalMin * 60 * 1000;
